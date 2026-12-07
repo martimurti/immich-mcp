@@ -170,6 +170,10 @@ class FakeImmich:
                 items = [a for a in items if a["id"] in self.asset_tags.get(tid, set())]
             if not body.get("withPeople"):
                 items = [{**a, "people": []} for a in items]
+            if path == "/search/metadata" and "filter" in body:
+                order = body.get("orderBy", {"field": "fileCreatedAt", "direction": "desc"})
+                items.sort(key=lambda a: a[order.get("field", "fileCreatedAt")],
+                           reverse=order.get("direction", "desc") == "desc")
             size, page = body.get("size", 100), int(body.get("cursor", body.get("page", 1)))
             chunk = items[(page - 1) * size: page * size]
             if path == "/search/metadata" and "filter" in body:

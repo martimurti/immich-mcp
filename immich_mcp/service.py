@@ -137,7 +137,7 @@ class Service:
         while True:
             if structured:
                 body = {"filter": {"albumIds": {"any": [album_id]}, "trashedAt": {"eq": None}},
-                        "size": 1000, "withExif": True}
+                        "size": 1000, "withExif": True, "orderBy": {"field": "fileCreatedAt", "direction": "asc"}}
                 if cursor:
                     body["cursor"] = cursor
             else:
@@ -163,7 +163,7 @@ class Service:
     async def search_assets(self, *, query, filename, description, asset_type, taken_after, taken_before,
                             album_id, is_favorite, page, page_size, person_ids=None, tag_ids=None) -> dict:
         page, size = _page(page, page_size)
-        if album_id:
+        if album_id is not None:
             self.policy._validate_id(album_id)
         version = tuple(int(p) for p in (await self.immich.version()).split(".")[:2])
         if version < (3, 2):

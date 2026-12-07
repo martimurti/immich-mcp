@@ -262,7 +262,7 @@ async def test_album_without_exif_is_counted_and_visible(svc, fake):
     assert r['album']['asset_count'] == 2
 
 
-@pytest.mark.parametrize('bad', ['not-an-id', 'a'*32, '00000000-0000-1000-8000-000000000001'])
+@pytest.mark.parametrize('bad', ['', 'not-an-id', 'a'*32, '00000000-0000-1000-8000-000000000001'])
 async def test_search_rejects_bad_album_before_any_request(svc, fake, bad):
     with pytest.raises(ToolFailure):
         await run(svc, search(svc, album_id=bad))
@@ -293,3 +293,14 @@ async def test_album_cursor_scan_keeps_metadata_less_members_across_pages(svc, f
     r = await run(svc, svc.get_album(fake.memes, 11, 100))
     assert r['album']['asset_count'] == 1006
     assert len(r['assets']) == 6 and r['next_page'] is None
+
+
+async def test_structured_album_pages_remain_oldest_first(svc, fake):
+    oldest = fake.add_asset(fake.memes, 'oldest.png')
+    fake.assets[oldest]['fileCreatedAt'] = '2000-01-01T00:00:00Z'
+    newest = fake.add_asset(fake.memes, 'newest.png')
+    fake.assets[newest]['fileCreatedAt'] = '2030-01-01T00:00:00Z'
+    first = await run(svc, svc.get_album(fake.memes, 1, 1))
+    last = await run(svc, svc.get_album(fake.memes, 3, 1))
+    assert first['assets'][0]['id'] == oldest
+    assert last['assets'][0]['id'] == newest
