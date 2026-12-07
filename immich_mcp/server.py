@@ -126,6 +126,7 @@ class ServerInfo(TypedDict):
     includes_assets_without_album: bool
     visible_album_count: int
     limits: Limits
+    read_only: bool
     upload_sources: list[str]
     delete_behavior: str
     share_links_enabled: bool
@@ -392,7 +393,13 @@ class _Fail(Exception):
 
 
 def build(service: Service) -> MCPServer:
-    instructions = INSTRUCTIONS + ("\n\nNotes from this server's owner:\n" + service.cfg.instructions_extra
+    read_tools = {"get_server_info", "search_assets", "get_asset", "get_asset_image",
+                  "list_albums", "get_album", "list_people", "list_tags"}
+    base_instructions = ("Read-only private Immich library. Browse and search only the owner's allowed albums. "
+                         "get_asset_image returns photo bytes to the connected client. Uploads, changes, "
+                         "shares, upload history and duplicate cleanup are disabled."
+                         if service.cfg.read_only else INSTRUCTIONS)
+    instructions = base_instructions + ("\n\nNotes from this server's owner:\n" + service.cfg.instructions_extra
                                    if service.cfg.instructions_extra else "")
     mcp = MCPServer(name="immich", title="Immich", instructions=instructions,
                     version="1.0.0")
@@ -408,6 +415,8 @@ def build(service: Service) -> MCPServer:
     def tool(**kw):
         """mcp.tool, but a _Fail raised inside the tool is returned as its error result."""
         def deco(fn):
+            if service.cfg.read_only and fn.__name__ not in read_tools:
+                return fn
             @functools.wraps(fn)
             async def wrapper(*a, **k):
                 try:

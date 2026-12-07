@@ -25,6 +25,8 @@ class Policy:
         self._albums_at = float("-inf")     # never loaded (monotonic() starts near 0 on a fresh boot)
         self._assets: set[str] = set()
         self._people: dict[str, dict] = {}
+        self._album_members: dict[str, set[str]] = {}
+        self._excluded_album_ids: list[str] = []
         self._assets_at = float("-inf")
         self._lock = asyncio.Lock()
 
@@ -42,6 +44,13 @@ class Policy:
     async def visible_asset_ids(self) -> set[str]:
         async with self._lock:
             if time.monotonic() - self._assets_at > self.asset_ttl:
+                # Refresh names directly: a near-expiry album cache must not extend revocation.
+                allb = await self.immich.albums()
+                refreshed_at = time.monotonic()
+                albums = sorted((a for a in allb if self.cfg.album_allowed(a["albumName"])),
+                                key=lambda a: a["albumName"])
+                excluded_albums = [a["id"] for a in allb if self.cfg.album_excluded(a["albumName"])]
+                members: dict[str, set[str]] = {}
                 ids: set[str] = set()
                 rows: dict[str, list] = {}          # asset id -> its people
                 excluded: set[str] = set()
@@ -52,28 +61,53 @@ class Policy:
                         r = await self.immich.search_metadata({**body, "size": 1000, "page": page, "withPeople": True})
                         for x in r["items"]:
                             if into_ids:
+                                if body.get("albumIds"):
+                                    members.setdefault(body["albumIds"][0], set()).add(x["id"])
                                 ids.add(x["id"])
                                 rows[x["id"]] = x.get("people") or []
                             else:
                                 excluded.add(x["id"])
                         page = int(r["nextPage"]) if r.get("nextPage") else 0
 
-                for a in await self.visible_albums():
+                for a in albums:
                     await scan({"albumIds": [a["id"]]}, True)
                 if self.cfg.include_assets_without_album:
                     await scan({"isNotInAlbum": True}, True)
-                if self.cfg.excluded_album_prefixes:      # deny wins: drop anything that is also in an excluded album
-                    for a in await self.immich.albums():
-                        if self.cfg.album_excluded(a["albumName"]):
-                            await scan({"albumIds": [a["id"]]}, False)
+                for aid in excluded_albums:
+                    await scan({"albumIds": [aid]}, False)
                 ids -= excluded
                 people: dict[str, dict] = {}
                 for aid in ids:
                     for p in rows.get(aid, []):
                         e = people.setdefault(p["id"], {"id": p["id"], "name": p.get("name") or "", "photo_count": 0})
                         e["photo_count"] += 1
-                self._assets, self._people, self._assets_at = ids, people, time.monotonic()
+                self._albums, self._albums_at = albums, refreshed_at
+                self._album_members, self._excluded_album_ids = members, excluded_albums
+                self._assets, self._people, self._assets_at = ids, people, refreshed_at
             return self._assets
+
+    async def album_asset_count(self, album_id: str) -> int:
+        visible = await self.visible_asset_ids()
+        return len(self._album_members.get(album_id, set()) & visible)
+
+    async def search_filter(self, album_id: str | None = None) -> dict | None:
+        """Native any-album union, with deny membership excluded before ranking/limits."""
+        await self.visible_asset_ids()
+        if album_id:
+            await self.album(album_id)
+            result = {"albumIds": {"any": [album_id]}}
+        else:
+            branches = []
+            if self._albums:
+                branches.append({"albumIds": {"any": [a["id"] for a in self._albums]}})
+            if self.cfg.include_assets_without_album:
+                branches.append({"hasAlbums": {"eq": False}})
+            if not branches:
+                return None
+            result = branches[0] if len(branches) == 1 else {"or": branches}
+        if self._excluded_album_ids:
+            result.setdefault("albumIds", {})["none"] = list(self._excluded_album_ids)
+        return result
 
     async def visible_people(self) -> dict[str, dict]:
         """People who appear in at least one visible asset -> {id, name, photo_count (visible photos)}."""

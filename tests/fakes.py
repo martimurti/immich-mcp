@@ -104,6 +104,35 @@ class FakeImmich:
             return httpx.Response(200, json=res)
         if path in ("/search/metadata", "/search/smart"):
             items = [a for i, a in self.assets.items() if i not in self.trashed]
+            if "filter" in body:
+                # Immich >=3.2 rejects mixing structured filters with deprecated flat fields.
+                legacy = {"page", "albumIds", "isNotInAlbum", "type", "isFavorite", "takenAfter", "takenBefore",
+                          "personIds", "tagIds", "originalFileName", "description"}
+                if legacy.intersection(body):
+                    return httpx.Response(400, json={"message": "mixed filter shapes"})
+
+                def matches(a, f):
+                    aid = a["id"]
+                    membership = {album for album, ids in self.members.items() if aid in ids}
+                    albums = f.get("albumIds", {})
+                    if "any" in albums and not membership.intersection(albums["any"]): return False
+                    if "none" in albums and membership.intersection(albums["none"]): return False
+                    if "hasAlbums" in f and bool(membership) != f["hasAlbums"]["eq"]: return False
+                    if "or" in f and not any(matches(a, branch) for branch in f["or"]): return False
+                    for field in ("type", "isFavorite"):
+                        if field in f and a.get(field) != f[field]["eq"]: return False
+                    date = f.get("takenAt", {})
+                    if "gte" in date and a["fileCreatedAt"] < date["gte"]: return False
+                    if "lt" in date and a["fileCreatedAt"] >= date["lt"]: return False
+                    for field in ("originalFileName", "description"):
+                        if field in f:
+                            value = a.get(field, "") if field != "description" else a.get("exifInfo", {}).get(field, "")
+                            if f[field]["like"].strip("%").lower() not in value.lower(): return False
+                    if "personIds" in f and not set(f["personIds"]["all"]).issubset({p["id"] for p in a["people"]}): return False
+                    if "tagIds" in f and not all(aid in self.asset_tags.get(t, set()) for t in f["tagIds"]["all"]): return False
+                    return True
+
+                items = [a for a in items if matches(a, body["filter"])]
             for aid in body.get("albumIds", []):
                 items = [a for a in items if a["id"] in self.members[aid]]
             if body.get("originalFileName"):

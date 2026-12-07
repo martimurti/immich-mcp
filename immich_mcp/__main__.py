@@ -18,7 +18,7 @@ def make_service(cfg: Config):
     from .ledger import Ledger
     from .service import Service
     immich = Immich(cfg.immich_url, cfg.api_key())
-    return Service(cfg, immich, Ledger(os.path.join(cfg.state_dir, "uploads.db")))
+    return Service(cfg, immich, None if cfg.read_only else Ledger(os.path.join(cfg.state_dir, "uploads.db")))
 
 
 def make_app(cfg: Config, service=None):

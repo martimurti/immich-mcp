@@ -75,6 +75,34 @@ In Immich: *Account Settings → API Keys → New API Key*, and grant only what 
 (Drop the `sharedLink.*`/`asset.share` ones if you won't enable share links, `person.update` if you don't want
 naming, and so on. A tool whose permission is missing returns a `permission` error.)
 
+### Optional read-only connector
+
+Set `READ_ONLY=true` to expose only server information, asset/album search and viewing,
+people listing, and tag listing. The same restriction is enforced in the service before
+any upload fetch, chunk write, ledger access, or Immich mutation. No upload ledger or
+chunk directory is created in this mode. Upload history is not exposed. The duplicate
+tool is also omitted because Immich's duplicate-read endpoint may clean up stored
+singleton groups. `READ_ONLY` defaults to `false` for existing installations; invalid
+values stop startup. Restart the server after changing the setting.
+
+Use a new dedicated API key with only `asset.read`, `asset.view` and `album.read`;
+add `person.read` / `tag.read` only if those tools are wanted. Never reuse a broader
+write key merely because read-only mode is enabled. Keep the album allow-list narrow.
+A read-only connector still sends the selected photos and their metadata to the AI
+client: choosing this mode is not consent to expose private media to its provider.
+
+Album counts and pagination include only visible members. Aggregate album date ranges
+are returned as `null` because the upstream ranges can include excluded photos.
+Asset visibility refreshes use fresh album names; revocation can still take up to the
+configured asset-cache lifetime (five minutes by default).
+
+Search requires Immich **3.2 or newer** and uses structured filters to apply the union
+of allowed albums (plus optional unfiled assets), then subtract excluded albums, before
+native ranking and result limits. It returns a bounded native top-result window (500 by
+default, at most 1,000); MCP pages slice that window. `truncated_scan=true` means more
+matching results exist upstream. Narrow the query or select an album to reach further
+results. This is not exhaustive pagination of an arbitrarily large search.
+
 ### 2. Run it
 
 **Docker** (next to Immich): copy `deploy/immich-mcp.env.example` to `immich-mcp.env`, fill it in, put the API key

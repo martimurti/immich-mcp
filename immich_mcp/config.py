@@ -37,6 +37,9 @@ class Config:
     # ALLOWED_ALBUM_PREFIXES=* this means "the whole library minus excluded albums".
     include_assets_without_album: bool = False
 
+    # Read-only tools only: no uploads, writes, ledger access, or duplicate cleanup.
+    read_only: bool = False
+
     # Auth at the MCP boundary: "token" (loopback HTTP: tunnel-client, Claude Code),
     # "cloudflare" (Cloudflare Access JWT, for a later public endpoint), "none" (stdio / tests only).
     auth_mode: str = "token"
@@ -92,6 +95,10 @@ class Config:
         c.allowed_album_prefixes = _list("ALLOWED_ALBUM_PREFIXES", ",".join(c.allowed_album_prefixes))
         c.excluded_album_prefixes = _list("EXCLUDED_ALBUM_PREFIXES")
         c.include_assets_without_album = e("INCLUDE_ASSETS_WITHOUT_ALBUM", "false").lower() in ("1", "true", "yes")
+        read_only = e("READ_ONLY", "false").strip().lower()
+        if read_only not in ("1", "true", "yes", "0", "false", "no"):
+            raise ValueError("READ_ONLY must be true/false, yes/no or 1/0")
+        c.read_only = read_only in ("1", "true", "yes")
         c.auth_mode = e("AUTH_MODE", c.auth_mode)
         c.token_file = e("TOKEN_FILE", c.token_file)
         c.cf_team_domain = e("CF_ACCESS_TEAM_DOMAIN", c.cf_team_domain)
