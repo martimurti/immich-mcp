@@ -46,7 +46,9 @@ class Policy:
     @staticmethod
     def _validate_id(value: str):
         try:
-            UUID(value)
+            parsed = UUID(value)
+            if parsed.version != 4 or str(parsed) != value.lower():
+                raise ValueError("Immich requires a hyphenated UUIDv4")
         except (ValueError, TypeError, AttributeError):
             raise Denied("invalid UUID") from None
 

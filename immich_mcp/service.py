@@ -131,19 +131,31 @@ class Service:
         a = await self.policy.album(album_id)
         visible = await self.policy.visible_asset_ids()
         # Count and page share the same live stream; retain only the requested range.
-        selected, count, ipage = [], 0, 1
+        selected, count, ipage, cursor = [], 0, 1, None
+        structured = tuple(int(p) for p in (await self.immich.version()).split(".")[:2]) >= (3, 2)
         start, stop = (page - 1) * size, page * size
         while True:
-            result = await self.immich.search_metadata({"albumIds": [album_id], "page": ipage, "size": 1000,
-                                                        "order": "asc", "withExif": True})
+            if structured:
+                body = {"filter": {"albumIds": {"any": [album_id]}, "trashedAt": {"eq": None}},
+                        "size": 1000, "withExif": True}
+                if cursor:
+                    body["cursor"] = cursor
+            else:
+                body = {"albumIds": [album_id], "page": ipage, "size": 1000, "order": "asc", "withExif": True}
+            result = await self.immich.search_metadata(body)
             for row in result["items"]:
                 if row["id"] in visible:
                     if start <= count < stop:
                         selected.append(_asset_summary(row))
                     count += 1
-            if not result.get("nextPage"):
+            cursor = result.get("nextCursor") if structured else None
+            if structured:
+                if not cursor:
+                    break
+            elif result.get("nextPage"):
+                ipage = int(result["nextPage"])
+            else:
                 break
-            ipage = int(result["nextPage"])
         summary = _album_summary({**a, "assetCount": count, "startDate": None, "endDate": None})
         return {"album": summary, "assets": selected, "page": page,
                 "next_page": page + 1 if count > stop else None}
@@ -151,6 +163,8 @@ class Service:
     async def search_assets(self, *, query, filename, description, asset_type, taken_after, taken_before,
                             album_id, is_favorite, page, page_size, person_ids=None, tag_ids=None) -> dict:
         page, size = _page(page, page_size)
+        if album_id:
+            self.policy._validate_id(album_id)
         version = tuple(int(p) for p in (await self.immich.version()).split(".")[:2])
         if version < (3, 2):
             if self.cfg.read_only:
@@ -197,7 +211,9 @@ class Service:
 
     @staticmethod
     def _literal_pattern(value: str) -> str:
-        # Immich's LIKE filter adds surrounding wildcards itself; escape literal inputs.
+        # Escape after the punctuation substitutions in PostgreSQL's default unaccent rules.
+        # Immich adds surrounding wildcards itself. A custom unaccent dictionary is not supported.
+        value = value.translate(str.maketrans({'＿':'_', '％':'%', '﹪':'%', '＼':'\\', '﹨':'\\', '∖':'\\'}))
         return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
     async def _legacy_search_assets(self, *, query, filename, description, asset_type, taken_after, taken_before,

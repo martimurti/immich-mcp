@@ -104,6 +104,8 @@ class FakeImmich:
             return httpx.Response(200, json=res)
         if path in ("/search/metadata", "/search/smart"):
             items = [a for i, a in self.assets.items() if i not in self.trashed]
+            if "filter" not in body and body.get("withExif") and getattr(self, "legacy_exif_inner_join", False):
+                items = [a for a in items if a.get("exifInfo") is not None]
             if "filter" in body and getattr(self, "structured_includes_trash", False):
                 items = list(self.assets.values())
             if "filter" in body and getattr(self, "ignore_structured", False):
@@ -132,7 +134,10 @@ class FakeImmich:
                     for field in ("originalFileName", "description"):
                         if field in f:
                             value = a.get(field, "") if field != "description" else a.get("exifInfo", {}).get(field, "")
-                            pattern = f[field]["like"]
+                            # Default PostgreSQL unaccent maps these punctuation characters.
+                            unaccent = str.maketrans({'＿':'_', '％':'%', '﹪':'%', '＼':'\\', '﹨':'\\', '∖':'\\'})
+                            pattern = f[field]["like"].translate(unaccent)
+                            value = value.translate(unaccent)
                             regex = ""
                             escaped = False
                             for ch in pattern:
@@ -165,8 +170,11 @@ class FakeImmich:
                 items = [a for a in items if a["id"] in self.asset_tags.get(tid, set())]
             if not body.get("withPeople"):
                 items = [{**a, "people": []} for a in items]
-            size, page = body.get("size", 100), body.get("page", 1)
+            size, page = body.get("size", 100), int(body.get("cursor", body.get("page", 1)))
             chunk = items[(page - 1) * size: page * size]
+            if path == "/search/metadata" and "filter" in body:
+                return httpx.Response(200, json={"assets": {"items": chunk, "total": len(items), "count": len(chunk),
+                      "nextCursor": str(page + 1) if page * size < len(items) else None, "nextPage": None}})
             if path == "/search/smart" and "filter" in body and getattr(self, "smart_no_paging", False):
                 return httpx.Response(200, json={"assets": {"items": chunk, "total": len(chunk), "count": len(chunk),
                                                            "nextPage": None, "nextCursor": None}})

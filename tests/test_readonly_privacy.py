@@ -251,3 +251,45 @@ async def test_deep_empty_album_page_preserves_count(svc, fake):
     r = await run(svc, svc.get_album(fake.memes, 1000000, 100))
     assert r['assets'] == [] and r['next_page'] is None
     assert r['album']['asset_count'] == 1
+
+
+async def test_album_without_exif_is_counted_and_visible(svc, fake):
+    target = fake.add_asset(fake.memes, 'awaiting-metadata.png')
+    fake.assets[target]['exifInfo'] = None
+    fake.legacy_exif_inner_join = True
+    r = await run(svc, svc.get_album(fake.memes, 1, 50))
+    assert {a['id'] for a in r['assets']} == {fake.visible_asset, target}
+    assert r['album']['asset_count'] == 2
+
+
+@pytest.mark.parametrize('bad', ['not-an-id', 'a'*32, '00000000-0000-1000-8000-000000000001'])
+async def test_search_rejects_bad_album_before_any_request(svc, fake, bad):
+    with pytest.raises(ToolFailure):
+        await run(svc, search(svc, album_id=bad))
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize('bad', ['a'*32, '00000000-0000-1000-8000-000000000001'])
+async def test_direct_asset_requires_canonical_uuid4_before_any_request(svc, fake, bad):
+    with pytest.raises(ToolFailure):
+        await run(svc, svc.get_asset(bad))
+    assert fake.calls == []
+
+
+@pytest.mark.parametrize('punctuation', ['＿', '％', '﹪', '＼', '﹨', '∖'])
+async def test_unaccent_punctuation_cannot_become_wildcard(svc, fake, punctuation):
+    fake.add_asset(fake.memes, 'IMGX001.png')
+    target = fake.add_asset(fake.memes, 'IMG'+punctuation+'001.png')
+    r = await run(svc, search(svc, query='photo', filename='IMG'+punctuation))
+    assert [a['id'] for a in r['assets']] == [target]
+
+
+async def test_album_cursor_scan_keeps_metadata_less_members_across_pages(svc, fake):
+    for i in range(1005):
+        aid = fake.add_asset(fake.memes, f'{i}.png')
+        fake.assets[aid]['exifInfo'] = None
+    fake.legacy_exif_inner_join = True
+    await svc.policy.visible_asset_ids()
+    r = await run(svc, svc.get_album(fake.memes, 11, 100))
+    assert r['album']['asset_count'] == 1006
+    assert len(r['assets']) == 6 and r['next_page'] is None
