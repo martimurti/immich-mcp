@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import time
+from uuid import UUID
 
 from .config import Config
 from .immich import Immich, ImmichError
@@ -15,6 +16,10 @@ from .immich import Immich, ImmichError
 
 class Denied(Exception):
     """The asset or album exists (or may exist) but is outside the allow-list. Reported as not_found."""
+
+
+class AlbumReadApprovalRequired(Exception):
+    """Immich album GET housekeeping needs explicit operator acknowledgement."""
 
 
 class Policy:
@@ -30,12 +35,27 @@ class Policy:
         self._assets_at = float("-inf")
         self._lock = asyncio.Lock()
 
+    def _check_album_reads(self):
+        if self.cfg.read_only and not self.cfg.allow_album_read_housekeeping:
+            raise AlbumReadApprovalRequired("Immich album reads may repair covers; explicit housekeeping approval is required")
+
+    async def _fetch_albums(self, asset_id=None):
+        self._check_album_reads()
+        return await self.immich.albums(asset_id)
+
+    @staticmethod
+    def _validate_id(value: str):
+        try:
+            UUID(value)
+        except (ValueError, TypeError, AttributeError):
+            raise Denied("invalid UUID") from None
+
     def invalidate(self):
         self._albums_at = self._assets_at = float("-inf")
 
     async def visible_albums(self) -> list[dict]:
         if time.monotonic() - self._albums_at > self.album_ttl:
-            allb = await self.immich.albums()
+            allb = await self._fetch_albums()
             self._albums = sorted((a for a in allb if self.cfg.album_allowed(a["albumName"])),
                                   key=lambda a: a["albumName"])
             self._albums_at = time.monotonic()
@@ -45,7 +65,7 @@ class Policy:
         async with self._lock:
             if time.monotonic() - self._assets_at > self.asset_ttl:
                 # Refresh names directly: a near-expiry album cache must not extend revocation.
-                allb = await self.immich.albums()
+                allb = await self._fetch_albums()
                 refreshed_at = time.monotonic()
                 albums = sorted((a for a in allb if self.cfg.album_allowed(a["albumName"])),
                                 key=lambda a: a["albumName"])
@@ -121,6 +141,8 @@ class Policy:
         return p
 
     async def album(self, album_id: str) -> dict:
+        self._validate_id(album_id)
+        self._check_album_reads()
         try:
             a = await self.immich.album(album_id)
         except ImmichError as e:
@@ -132,17 +154,23 @@ class Policy:
         return a
 
     async def is_visible(self, asset_id: str) -> bool:
+        self._validate_id(asset_id)
         if asset_id in await self.visible_asset_ids():
             return True
         try:   # cache may be stale (just uploaded/added): ask Immich directly. Exclude wins.
-            names = [a["albumName"] for a in await self.immich.albums(asset_id)]
+            names = [a["albumName"] for a in await self._fetch_albums(asset_id)]
         except ImmichError:
             return False
         if any(self.cfg.album_excluded(n) for n in names):
             return False
         if any(self.cfg.album_allowed(n) for n in names):
             return True
-        return not names and self.cfg.include_assets_without_album
+        if not names and self.cfg.include_assets_without_album:
+            # Empty album lists can mean private partner albums, not genuinely unfiled.
+            r = await self.immich.search_metadata({"id": asset_id, "isNotInAlbum": True, "size": 1})
+            return any(a["id"] == asset_id and not a.get("isTrashed") and
+                       a.get("visibility") not in ("hidden", "locked") for a in r["items"])
+        return False
 
     async def require_assets(self, ids: list[str]) -> None:
         hidden = [i for i in ids if not await self.is_visible(i)]
@@ -150,5 +178,5 @@ class Policy:
             raise Denied(", ".join(hidden))
 
     async def visible_album_names_for(self, asset_id: str) -> list[dict]:
-        return [{"id": a["id"], "name": a["albumName"]} for a in await self.immich.albums(asset_id)
+        return [{"id": a["id"], "name": a["albumName"]} for a in await self._fetch_albums(asset_id)
                 if self.cfg.album_allowed(a["albumName"])]

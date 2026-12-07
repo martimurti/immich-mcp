@@ -104,6 +104,10 @@ class FakeImmich:
             return httpx.Response(200, json=res)
         if path in ("/search/metadata", "/search/smart"):
             items = [a for i, a in self.assets.items() if i not in self.trashed]
+            if "filter" in body and getattr(self, "structured_includes_trash", False):
+                items = list(self.assets.values())
+            if "filter" in body and getattr(self, "ignore_structured", False):
+                body = {k: v for k, v in body.items() if k != "filter"}
             if "filter" in body:
                 # Immich >=3.2 rejects mixing structured filters with deprecated flat fields.
                 legacy = {"page", "albumIds", "isNotInAlbum", "type", "isFavorite", "takenAfter", "takenBefore",
@@ -113,6 +117,7 @@ class FakeImmich:
 
                 def matches(a, f):
                     aid = a["id"]
+                    if f.get("trashedAt") == {"eq": None} and aid in self.trashed: return False
                     membership = {album for album, ids in self.members.items() if aid in ids}
                     albums = f.get("albumIds", {})
                     if "any" in albums and not membership.intersection(albums["any"]): return False
@@ -127,7 +132,16 @@ class FakeImmich:
                     for field in ("originalFileName", "description"):
                         if field in f:
                             value = a.get(field, "") if field != "description" else a.get("exifInfo", {}).get(field, "")
-                            if f[field]["like"].strip("%").lower() not in value.lower(): return False
+                            pattern = f[field]["like"]
+                            regex = ""
+                            escaped = False
+                            for ch in pattern:
+                                if escaped: regex += re.escape(ch); escaped = False
+                                elif ch == "\\": escaped = True
+                                elif ch == "%": regex += ".*"
+                                elif ch == "_": regex += "."
+                                else: regex += re.escape(ch)
+                            if not re.search(regex, value, re.I): return False
                     if "personIds" in f and not set(f["personIds"]["all"]).issubset({p["id"] for p in a["people"]}): return False
                     if "tagIds" in f and not all(aid in self.asset_tags.get(t, set()) for t in f["tagIds"]["all"]): return False
                     return True
@@ -153,6 +167,9 @@ class FakeImmich:
                 items = [{**a, "people": []} for a in items]
             size, page = body.get("size", 100), body.get("page", 1)
             chunk = items[(page - 1) * size: page * size]
+            if path == "/search/smart" and "filter" in body and getattr(self, "smart_no_paging", False):
+                return httpx.Response(200, json={"assets": {"items": chunk, "total": len(chunk), "count": len(chunk),
+                                                           "nextPage": None, "nextCursor": None}})
             return httpx.Response(200, json={"assets": {"items": chunk, "total": len(items), "count": len(chunk),
                                                         "nextPage": str(page + 1) if page * size < len(items) else None}})
         mm = re.fullmatch(r"/assets/([^/]+)", path)

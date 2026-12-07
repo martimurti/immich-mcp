@@ -22,6 +22,7 @@ def fake():
 def cfg(tmp_path):
     c = Config(immich_api_key="test-key", state_dir=str(tmp_path), auth_mode="none",
                allowed_album_prefixes=("Family - ",))
+    c.allow_album_read_housekeeping = True  # Explicit synthetic-only operator acknowledgement.
     return c
 
 

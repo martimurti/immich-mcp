@@ -14,6 +14,8 @@ from .config import Config
 
 
 def make_service(cfg: Config):
+    if cfg.read_only and not cfg.allow_album_read_housekeeping:
+        raise ValueError("READ_ONLY requires explicit ALLOW_ALBUM_READ_HOUSEKEEPING approval")
     from .immich import Immich
     from .ledger import Ledger
     from .service import Service

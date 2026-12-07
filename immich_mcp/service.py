@@ -15,7 +15,7 @@ from .config import Config
 from .immich import Immich, ImmichError
 from .ingest import IngestError, Media, check_media, fetch_url, from_base64
 from .ledger import Ledger, upload_id_for
-from .policy import Denied, Policy
+from .policy import AlbumReadApprovalRequired, Denied, Policy
 
 audit_log = logging.getLogger("immich_mcp.audit")
 PAGE_MAX = 100
@@ -86,6 +86,8 @@ class Service:
     async def _wrap(self, coro):
         try:
             return await coro
+        except AlbumReadApprovalRequired as e:
+            raise ToolFailure("permission", str(e))
         except Denied as e:
             raise ToolFailure("not_found", f"not found or not visible to this connector: {e}")
         except ImmichError as e:
@@ -128,25 +130,39 @@ class Service:
         page, size = _page(page, page_size)
         a = await self.policy.album(album_id)
         visible = await self.policy.visible_asset_ids()
-        hits, ipage = [], 1
-        while len(hits) < page * size + 1:
-            r = await self.immich.search_metadata({"albumIds": [album_id], "page": ipage, "size": 1000,
-                                                   "order": "asc", "withExif": True})
-            hits.extend(x for x in r["items"] if x["id"] in visible)
-            if not r.get("nextPage"):
+        # Count and page share the same live stream; retain only the requested range.
+        selected, count, ipage = [], 0, 1
+        start, stop = (page - 1) * size, page * size
+        while True:
+            result = await self.immich.search_metadata({"albumIds": [album_id], "page": ipage, "size": 1000,
+                                                        "order": "asc", "withExif": True})
+            for row in result["items"]:
+                if row["id"] in visible:
+                    if start <= count < stop:
+                        selected.append(_asset_summary(row))
+                    count += 1
+            if not result.get("nextPage"):
                 break
-            ipage = int(r["nextPage"])
-        return {"album": await self._visible_album_summary(a),
-                "assets": [_asset_summary(x) for x in hits[(page - 1) * size:page * size]],
-                "page": page, "next_page": page + 1 if len(hits) > page * size else None}
+            ipage = int(result["nextPage"])
+        summary = _album_summary({**a, "assetCount": count, "startDate": None, "endDate": None})
+        return {"album": summary, "assets": selected, "page": page,
+                "next_page": page + 1 if count > stop else None}
 
     async def search_assets(self, *, query, filename, description, asset_type, taken_after, taken_before,
                             album_id, is_favorite, page, page_size, person_ids=None, tag_ids=None) -> dict:
         page, size = _page(page, page_size)
+        version = tuple(int(p) for p in (await self.immich.version()).split(".")[:2])
+        if version < (3, 2):
+            if self.cfg.read_only:
+                raise ToolFailure("not_configured", "READ_ONLY search requires Immich >=3.2")
+            return await self._legacy_search_assets(query=query, filename=filename, description=description,
+                asset_type=asset_type, taken_after=taken_after, taken_before=taken_before, album_id=album_id,
+                is_favorite=is_favorite, page=page, page_size=page_size, person_ids=person_ids, tag_ids=tag_ids)
         visible = await self.policy.visible_asset_ids()
         selection = await self.policy.search_filter(album_id)
         if selection is None:
             return {"assets": [], "page": page, "next_page": None, "truncated_scan": False}
+        selection["trashedAt"] = {"eq": None}
         if asset_type:
             selection["type"] = {"eq": asset_type}
         if taken_after or taken_before:
@@ -162,21 +178,71 @@ class Service:
         if tag_ids:
             selection["tagIds"] = {"all": list(tag_ids)}
         if filename:
-            selection["originalFileName"] = {"like": f"%{filename}%"}
+            selection["originalFileName"] = {"like": self._literal_pattern(filename)}
         if description:
-            selection["description"] = {"like": f"%{description}%"}
+            selection["description"] = {"like": self._literal_pattern(description)}
         # Immich >=3.2 structured filters are mutually exclusive with flat fields/page.
         # One bounded top-result request preserves native ranking across the album union.
         limit = min(1000, max(1, self.cfg.search_scan_limit))
-        body = {"filter": selection, "withExif": True, "size": limit}
+        body = {"filter": selection, "withExif": True, "size": min(1000, limit + 1)}
         search = self.immich.search_smart if query else self.immich.search_metadata
         if query:
             body["query"] = query
         r = await search(body)
-        hits = [x for x in r["items"] if x["id"] in visible]
+        hits = [x for x in r["items"][:limit] if x["id"] in visible]
         return {"assets": [_asset_summary(x) for x in hits[(page - 1) * size:page * size]], "page": page,
                 "next_page": page + 1 if len(hits) > page * size else None,
-                "truncated_scan": bool(r.get("nextPage") or r.get("nextCursor") or r.get("total", 0) > len(r["items"]))}
+                "truncated_scan": bool(len(r["items"]) > limit or (limit == 1000 and len(r["items"]) == limit)
+                                       or r.get("nextPage") or r.get("nextCursor") or r.get("total", 0) > len(r["items"]))}
+
+    @staticmethod
+    def _literal_pattern(value: str) -> str:
+        # Immich's LIKE filter adds surrounding wildcards itself; escape literal inputs.
+        return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+    async def _legacy_search_assets(self, *, query, filename, description, asset_type, taken_after, taken_before,
+                            album_id, is_favorite, page, page_size, person_ids=None, tag_ids=None) -> dict:
+        page, size = _page(page, page_size)
+        body: dict = {"withExif": True}
+        if asset_type:
+            body["type"] = asset_type
+        if taken_after:
+            body["takenAfter"] = taken_after
+        if taken_before:
+            body["takenBefore"] = taken_before
+        if is_favorite is not None:
+            body["isFavorite"] = is_favorite
+        if album_id:
+            await self.policy.album(album_id)
+            body["albumIds"] = [album_id]
+        if person_ids:
+            body["personIds"] = list(person_ids)       # Immich: the asset must show ALL of these people
+        if tag_ids:
+            body["tagIds"] = list(tag_ids)
+        if not query:
+            if filename:
+                body["originalFileName"] = filename
+            if description:
+                body["description"] = description
+        search = self.immich.search_smart if query else self.immich.search_metadata
+        if query:
+            body["query"] = query
+        visible = await self.policy.visible_asset_ids()     # always: an allowed album can hold excluded assets
+        want_from, want_to = (page - 1) * size, page * size
+        hits, scanned, ipage, more = [], 0, 1, True
+        while more and len(hits) < want_to + 1 and scanned < self.cfg.search_scan_limit:
+            r = await search({**body, "page": ipage, "size": 100})
+            items = r["items"]
+            scanned += len(items)
+            if query and (filename or description):   # smart search can't combine these server-side
+                items = [x for x in items if (not filename or filename.lower() in (x.get("originalFileName") or "").lower())
+                         and (not description or description.lower() in ((x.get("exifInfo") or {}).get("description") or "").lower())]
+            hits += [x for x in items if visible is None or x["id"] in visible]
+            more = bool(r.get("nextPage"))
+            ipage += 1
+        return {"assets": [_asset_summary(x) for x in hits[want_from:want_to]], "page": page,
+                "next_page": page + 1 if len(hits) > want_to else None,
+                "truncated_scan": more and scanned >= self.cfg.search_scan_limit}
 
     async def get_asset(self, asset_id: str) -> dict:
         await self.policy.require_assets([asset_id])

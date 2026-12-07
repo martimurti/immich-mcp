@@ -39,6 +39,8 @@ class Config:
 
     # Read-only tools only: no uploads, writes, ledger access, or duplicate cleanup.
     read_only: bool = False
+    # Immich album GETs may repair covers; a read-only operator must acknowledge this.
+    allow_album_read_housekeeping: bool = False
 
     # Auth at the MCP boundary: "token" (loopback HTTP: tunnel-client, Claude Code),
     # "cloudflare" (Cloudflare Access JWT, for a later public endpoint), "none" (stdio / tests only).
@@ -99,6 +101,10 @@ class Config:
         if read_only not in ("1", "true", "yes", "0", "false", "no"):
             raise ValueError("READ_ONLY must be true/false, yes/no or 1/0")
         c.read_only = read_only in ("1", "true", "yes")
+        ack = e("ALLOW_ALBUM_READ_HOUSEKEEPING", "false").strip().lower()
+        if ack not in ("1", "true", "yes", "0", "false", "no"):
+            raise ValueError("ALLOW_ALBUM_READ_HOUSEKEEPING must be true/false, yes/no or 1/0")
+        c.allow_album_read_housekeeping = ack in ("1", "true", "yes")
         c.auth_mode = e("AUTH_MODE", c.auth_mode)
         c.token_file = e("TOKEN_FILE", c.token_file)
         c.cf_team_domain = e("CF_ACCESS_TEAM_DOMAIN", c.cf_team_domain)
@@ -146,6 +152,8 @@ class Config:
         out = []
         if not self.allowed_album_prefixes:
             out.append("ALLOWED_ALBUM_PREFIXES is required (comma-separated album-name prefixes, or * for every album)")
+        if self.read_only and not self.allow_album_read_housekeeping:
+            out.append("READ_ONLY album access requires ALLOW_ALBUM_READ_HOUSEKEEPING=true: Immich GETs may repair album covers")
         modes = {m.strip() for m in self.auth_mode.split(",") if m.strip()}
         if "token" in modes and not self.token_file:
             out.append("AUTH_MODE includes token but TOKEN_FILE is not set")

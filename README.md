@@ -85,6 +85,16 @@ tool is also omitted because Immich's duplicate-read endpoint may clean up store
 singleton groups. `READ_ONLY` defaults to `false` for existing installations; invalid
 values stop startup. Restart the server after changing the setting.
 
+**Native Immich housekeeping exception:** `GET /albums` and album-detail reads may
+repair missing or invalid covers, including covers outside the connector allow-list.
+`READ_ONLY` therefore means no MCP-requested mutations, not a transaction-level promise
+of zero database writes inside Immich. By default startup and album operations refuse
+this exception. Only after explicitly accepting that native maintenance, set
+`ALLOW_ALBUM_READ_HOUSEKEEPING=true`. Without that acknowledgement no album GET is
+sent in read-only mode. This flag does not enable any MCP write/upload/delete tool.
+If absolutely no upstream database changes are permitted, do not connect this server
+to the live library; use an isolated copy instead.
+
 Use a new dedicated API key with only `asset.read`, `asset.view` and `album.read`;
 add `person.read` / `tag.read` only if those tools are wanted. Never reuse a broader
 write key merely because read-only mode is enabled. Keep the album allow-list narrow.
@@ -96,12 +106,16 @@ are returned as `null` because the upstream ranges can include excluded photos.
 Asset visibility refreshes use fresh album names; revocation can still take up to the
 configured asset-cache lifetime (five minutes by default).
 
-Search requires Immich **3.2 or newer** and uses structured filters to apply the union
+The scoped read-only search requires Immich **3.2 or newer** and uses structured filters to apply the union
 of allowed albums (plus optional unfiled assets), then subtract excluded albums, before
 native ranking and result limits. It returns a bounded native top-result window (500 by
 default, at most 1,000); MCP pages slice that window. `truncated_scan=true` means more
 matching results exist upstream. Narrow the query or select an album to reach further
-results. This is not exhaustive pagination of an arbitrarily large search.
+results. At the API cap, a full window is conservatively marked potentially truncated.
+This is not exhaustive pagination of an arbitrarily large search. Existing write-mode
+installations on older Immich versions retain the legacy search path. Album detail
+counts and pages come from one live membership scan, retaining only the requested
+page; large albums can require multiple upstream metadata requests.
 
 ### 2. Run it
 

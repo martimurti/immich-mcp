@@ -146,3 +146,108 @@ async def test_listing_refresh_does_not_return_revoked_album(svc, fake, monkeypa
     now[0] += 6
     r = await run(svc, svc.list_albums(None, 1, 50))
     assert r['albums'] == []
+
+
+async def test_readonly_album_housekeeping_requires_explicit_ack(svc, fake):
+    svc.cfg.read_only = True
+    svc.cfg.allow_album_read_housekeeping = False
+    with pytest.raises(ToolFailure) as err:
+        await run(svc, svc.list_albums(None, 1, 50))
+    assert err.value.kind == 'permission'
+    assert fake.calls == []
+
+
+async def test_invalid_album_id_rejected_before_upstream(svc, fake):
+    with pytest.raises(ToolFailure):
+        await run(svc, svc.get_album('not-an-id', 1, 10))
+    assert fake.calls == []
+
+
+async def test_unfiled_requires_positive_search_not_empty_album_listing(svc, fake):
+    svc.cfg.include_assets_without_album = True
+    # Simulate partner access: the asset's private album is not visible in album listing.
+    orig = svc.immich.albums
+    async def albums(asset_id=None):
+        return [] if asset_id == fake.hidden_asset else await orig(asset_id)
+    svc.immich.albums = albums
+    assert not await svc.policy.is_visible(fake.hidden_asset)
+
+
+async def test_structured_search_excludes_trash_before_window(svc, fake):
+    svc.cfg.search_scan_limit = 2
+    for _ in range(5):
+        aid = fake.add_asset(fake.memes)
+        fake.trashed.add(aid)
+    target = fake.add_asset(fake.memes, 'target.png')
+    # Native structured search includes trash unless an explicit filter excludes it.
+    fake.structured_includes_trash = True
+    r = await run(svc, search(svc))
+    assert {a['id'] for a in r['assets']} == {fake.visible_asset, target}
+
+
+async def test_smart_window_truncation_without_upstream_paging(svc, fake):
+    svc.cfg.search_scan_limit = 2
+    for _ in range(5): fake.add_asset(fake.memes)
+    fake.smart_no_paging = True
+    r = await run(svc, search(svc, query='photo'))
+    assert len(r['assets']) == 2 and r['truncated_scan']
+
+
+async def test_legacy_write_mode_retains_filename_filter(svc, fake):
+    async def version(): return '3.1.0'
+    svc.immich.version = version
+    target = fake.add_asset(fake.memes, 'wanted.png')
+    fake.ignore_structured = True
+    r = await run(svc, search(svc, filename='wanted'))
+    assert [a['id'] for a in r['assets']] == [target]
+
+
+async def test_smart_filename_substring_is_literal(svc, fake):
+    fake.add_asset(fake.memes, 'IMGx001.png')
+    target = fake.add_asset(fake.memes, 'IMG_001.png')
+    r = await run(svc, search(svc, query='photo', filename='IMG_'))
+    assert [a['id'] for a in r['assets']] == [target]
+
+
+async def test_album_count_tracks_same_live_members_as_page(svc, fake):
+    other = fake.add_album('Family - Empty')
+    await svc.policy.visible_asset_ids()
+    fake.members[other].add(fake.visible_asset)
+    r = await run(svc, svc.get_album(other, 1, 10))
+    assert r['album']['asset_count'] == len(r['assets']) == 1
+    fake.members[other].clear()
+    r = await run(svc, svc.get_album(other, 1, 10))
+    assert r['album']['asset_count'] == len(r['assets']) == 0
+
+
+def test_readonly_startup_refuses_housekeeping_without_ack(cfg, tmp_path):
+    cfg.read_only = True
+    cfg.allow_album_read_housekeeping = False
+    cfg.state_dir = str(tmp_path / 'unused')
+    assert any('HOUSEKEEPING' in p for p in cfg.problems())
+    with pytest.raises(ValueError, match='HOUSEKEEPING'):
+        make_service(cfg)
+    assert not (tmp_path / 'unused').exists()
+
+
+async def test_readonly_refuses_legacy_search(svc, fake):
+    svc.cfg.read_only = True
+    async def version(): return '3.1.0'
+    svc.immich.version = version
+    with pytest.raises(ToolFailure, match='3.2'):
+        await run(svc, search(svc))
+    assert fake.calls == []
+
+
+async def test_full_api_cap_reports_possible_truncation(svc, fake):
+    svc.cfg.search_scan_limit = 1000
+    for _ in range(999): fake.add_asset(fake.memes)
+    fake.smart_no_paging = True
+    r = await run(svc, search(svc, query='photo'))
+    assert r['truncated_scan'] is True
+
+
+async def test_deep_empty_album_page_preserves_count(svc, fake):
+    r = await run(svc, svc.get_album(fake.memes, 1000000, 100))
+    assert r['assets'] == [] and r['next_page'] is None
+    assert r['album']['asset_count'] == 1
